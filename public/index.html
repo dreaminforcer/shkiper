@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ШКИПЕР</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+  <style>
+    body { background:#f3f4f6; font-family:Inter,system-ui,-apple-system,'Segoe UI',Roboto,"Helvetica Neue",Arial; }
+    .card { background:white; border-radius:10px; padding:12px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
+    .small { font-size:13px; color:#6b7280; }
+    .green { color:#10B981; }
+    .red { color:#EF4444; }
+    .scrollbox { max-height:360px; overflow:auto; }
+    #debug-console { background:#0f172a; color:#a7f3d0; padding:8px; border-radius:6px; font-family:monospace; font-size:12px; max-height:140px; overflow:auto; display:none; }
+    .btn { padding:8px 10px; border-radius:8px; border:0; cursor:pointer; }
+    /* Scale bar */
+    .scale-wrap { padding:12px; }
+    .scale { height:28px; background:#e6e7eb; border-radius:14px; position:relative; overflow:visible; }
+    .scale-center { position:absolute; left:50%; top:0; bottom:0; width:2px; background:#374151; transform:translateX(-1px); }
+    .scale-fill-pos { position:absolute; height:100%; background:rgba(16,185,129,0.6); left:50%; transition:width 400ms ease, left 400ms ease; }
+    .scale-fill-neg { position:absolute; height:100%; background:rgba(239,68,68,0.6); right:50%; transition:width 400ms ease, right 400ms ease; }
+    .scale-marker { position:absolute; top:-6px; width:14px; height:14px; border-radius:50%; background:#1f2937; transform:translateX(-50%); transition:left 400ms ease; box-shadow:0 2px 6px rgba(0,0,0,0.2); }
+    .scale-labels { display:flex; justify-content:space-between; margin-top:6px; font-size:12px; color:#374151; }
+    .scale-overflow { margin-top:6px; font-size:12px; color:#6b7280; }
+    .entry-row { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px; border-radius:6px; border:1px solid #eef2f7; }
+    .entry-actions button { margin-left:6px; }
+
+    /* Auth modal */
+    #auth-modal { position:fixed; inset:0; background:rgba(15,23,42,0.55); display:none; align-items:center; justify-content:center; padding:16px; z-index:50; }
+    #auth-modal .panel { width:100%; max-width:420px; background:white; border-radius:12px; padding:16px; box-shadow: 0 20px 60px rgba(0,0,0,0.25); }
+  </style>
+</head>
+<body class="p-6">
+  <div class="max-w-6xl mx-auto">
+    <header class="flex items-center justify-between mb-6">
+      <div>
+        <h1 class="text-2xl font-bold">ШКИПЕР</h1>
+        <div class="small">Хранилище: NeonDB (PostgreSQL) через backend на Render</div>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <div class="small" id="auth-status">Не авторизован</div>
+        <button id="open-login" class="btn bg-gray-100 text-sm">Войти</button>
+        <button id="logout" class="btn bg-red-100 text-sm hidden">Выйти</button>
+      </div>
+    </header>
+
+    <div class="grid grid-cols-3 gap-4">
+      <main class="col-span-2 space-y-4">
+        <!-- Chart -->
+        <section class="card">
+          <div class="flex items-center justify-between mb-2">
+            <div>
+              <div class="font-semibold">История прогресса</div>
+              <div class="small">Режим и период управляют графиком — изменение применятся немедленно.</div>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="period-select" class="border p-1 rounded text-sm">
+                <option value="7">7 дней</option>
+                <option value="30" selected>30 дней</option>
+                <option value="90">90 дней</option>
+                <option value="180">180 дней</option>
+              </select>
+              <select id="mode-select" class="border p-1 rounded text-sm">
+                <option value="cumulative">Накопительный</option>
+                <option value="daily">Ежедневные дельты</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="height:300px;">
+            <canvas id="progressChart"></canvas>
+          </div>
+
+          <div class="scale-wrap mt-4">
+            <div class="small mb-2">Шкала текущего состояния (−150 … +150)</div>
+            <div class="scale" id="main-scale">
+              <div class="scale-center" aria-hidden="true"></div>
+              <div class="scale-fill-pos" id="scale-fill-pos" style="width:0"></div>
+              <div class="scale-fill-neg" id="scale-fill-neg" style="width:0"></div>
+              <div class="scale-marker" id="scale-marker" style="left:50%"></div>
+            </div>
+            <div class="scale-labels"><div>-150</div><div>0</div><div>+150</div></div>
+            <div class="scale-overflow small" id="scale-overflow" aria-live="polite"></div>
+          </div>
+
+          <div class="flex items-center gap-4 mt-3 small">
+            <div>Текущий балл: <strong id="current-score">0</strong></div>
+            <div>% изменение (последний шаг): <strong id="pct-change">N/A</strong></div>
+            <div>Действий: <strong id="count-actions">0</strong></div>
+          </div>
+        </section>
+
+        <!-- Entries -->
+        <section class="card">
+          <div class="flex items-center justify-between mb-2">
+            <div>
+              <div class="font-semibold">Действия (Entries)</div>
+              <div class="small">Нажмите запись для редактирования. Есть кнопка удаления.</div>
+            </div>
+            <div class="small">Поля: дата, описание, значение</div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-4 mb-3">
+            <div>
+              <div class="small mb-2">Позитивные</div>
+              <div id="positive-list" class="scrollbox space-y-2"></div>
+            </div>
+            <div>
+              <div class="small mb-2">Негативные</div>
+              <div id="negative-list" class="scrollbox space-y-2"></div>
+            </div>
+          </div>
+
+          <div class="small border-t pt-3">
+            <div class="grid grid-cols-3 gap-2 items-end">
+              <div>
+                <label class="small">Дата / время</label>
+                <input id="entry-date" type="datetime-local" class="w-full border p-1 rounded text-sm" />
+              </div>
+              <div>
+                <label class="small">Описание</label>
+                <input id="entry-desc" type="text" class="w-full border p-1 rounded text-sm" />
+              </div>
+              <div>
+                <label class="small">Значение</label>
+                <input id="entry-value" type="number" step="0.01" class="w-full border p-1 rounded text-sm" />
+              </div>
+              <div class="col-span-3 flex gap-2 mt-2">
+                <button id="save-entry" type="button" class="btn bg-blue-600 text-white text-sm">Добавить</button>
+                <button id="clear-entries" type="button" class="btn bg-red-100 text-sm">Очистить все записи</button>
+                <div id="entry-error" class="text-red-600 text-sm ml-2"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Right: tasks & audit -->
+      <aside class="space-y-4">
+        <section class="card">
+          <div class="font-semibold mb-2">Задачи / Planner</div>
+
+          <div class="space-y-2">
+            <input id="task-title" placeholder="Название задачи" class="w-full border p-1 rounded text-sm" />
+            <input id="task-value" type="number" step="0.01" placeholder="planned value" class="w-full border p-1 rounded text-sm" />
+            <input id="task-due" type="date" class="w-full border p-1 rounded text-sm" />
+            <div class="flex gap-2">
+              <button id="add-task" type="button" class="btn bg-green-600 text-white text-sm">Создать задачу</button>
+              <button id="clear-tasks" type="button" class="btn bg-red-100 text-sm">Очистить задачи</button>
+            </div>
+            <div id="task-error" class="text-red-600 text-sm"></div>
+          </div>
+
+          <div class="mt-3 small">Список задач</div>
+          <div id="tasks-list" class="scrollbox mt-2 space-y-2"></div>
+        </section>
+
+        <section class="card">
+          <div class="font-semibold small mb-2">Audit log</div>
+          <div id="audit-list" class="scrollbox small"></div>
+        </section>
+
+        <section class="card small">
+          <div class="font-semibold mb-1">Инструменты</div>
+          <div class="flex flex-col gap-2">
+            <button id="export-csv" type="button" class="btn bg-gray-100 text-sm">Экспорт CSV</button>
+            <button id="import-csv" type="button" class="btn bg-gray-100 text-sm">Импорт CSV</button>
+            <input id="csv-file" type="file" accept=".csv" class="hidden" />
+            <button id="toggle-debug" type="button" class="btn bg-gray-100 text-sm">Показать debug</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+
+    <div id="debug-console" class="mt-6"></div>
+
+    <footer class="mt-6 small text-gray-500">
+      <div>Данные хранятся в NeonDB и привязаны к аккаунту пользователя.</div>
+    </footer>
+  </div>
+
+  <!-- Auth modal -->
+  <div id="auth-modal">
+    <div class="panel">
+      <div class="flex items-center justify-between mb-2">
+        <div class="font-semibold">Авторизация</div>
+        <button id="auth-close" class="btn bg-gray-100 text-sm">Закрыть</button>
+      </div>
+
+      <div class="small mb-3" id="auth-hint">
+        Введите email и пароль.
+      </div>
+
+      <div class="space-y-2">
+        <input id="auth-email" type="email" placeholder="email" class="w-full border p-2 rounded text-sm" />
+        <input id="auth-password" type="password" placeholder="пароль (мин. 8 символов)" class="w-full border p-2 rounded text-sm" />
+        <div class="flex gap-2">
+          <button id="auth-login" class="btn bg-blue-600 text-white text-sm">Войти</button>
+          <button id="auth-register" class="btn bg-gray-100 text-sm">Зарегистрироваться</button>
+        </div>
+        <div class="text-red-600 text-sm" id="auth-error"></div>
+        <div class="small text-gray-500 mt-2">
+          Если регистрация отключена, кнопка «Зарегистрироваться» вернёт ошибку.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
