@@ -70,6 +70,23 @@ function requireAuth(req, res, next) {
   next();
 }
 
+async function getViewContext(req) {
+  const as = req.query?.as ? String(req.query.as) : '';
+  const targetUserId = as && as.length ? as : req.user.id;
+  if (targetUserId === req.user.id) {
+    return { targetUserId, role: 'owner' };
+  }
+  const { rows } = await pool.query(
+    `SELECT id
+     FROM supervision
+     WHERE user_id=$1 AND supervisor_id=$2 AND status='approved'
+     LIMIT 1`,
+    [targetUserId, req.user.id]
+  );
+  if (!rows.length) return null;
+  return { targetUserId, role: 'supervisor' };
+}
+
 async function writeAudit(client, { userId, entityType, entityId, action, prev, next, meta }) {
   await client.query(
     `INSERT INTO audit_log (user_id, entity_type, entity_id, action, prev, next, meta)
@@ -147,14 +164,17 @@ app.get('/api/me', (req, res) => {
 
 // --- entries
 app.get('/api/entries', requireAuth, async (req, res) => {
+  const ctx = await getViewContext(req);
+  if (!ctx) return res.status(403).json({ error: 'forbidden' });
+
   const { rows } = await pool.query(
     `SELECT id, date, description, value, created_at, updated_at
      FROM entries
      WHERE user_id=$1
      ORDER BY date DESC`,
-    [req.user.id]
+    [ctx.targetUserId]
   );
-  res.json({ entries: rows });
+  res.json({ entries: rows, view: ctx });
 });
 
 app.post('/api/entries', requireAuth, async (req, res) => {
@@ -371,14 +391,17 @@ app.post('/api/entries/bulk', requireAuth, async (req, res) => {
 
 // --- tasks
 app.get('/api/tasks', requireAuth, async (req, res) => {
+  const ctx = await getViewContext(req);
+  if (!ctx) return res.status(403).json({ error: 'forbidden' });
+
   const { rows } = await pool.query(
     `SELECT id, title, planned_value, due_date, status, action_entry_id, created_at, updated_at
      FROM tasks
      WHERE user_id=$1
      ORDER BY created_at DESC`,
-    [req.user.id]
+    [ctx.targetUserId]
   );
-  res.json({ tasks: rows });
+  res.json({ tasks: rows, view: ctx });
 });
 
 app.post('/api/tasks', requireAuth, async (req, res) => {
@@ -563,8 +586,330 @@ app.post('/api/tasks/:id/mark_done', requireAuth, async (req, res) => {
   }
 });
 
+// --- supervisor access
+app.get('/api/supervision/overview', requireAuth, async (req, res) => {
+  const userId = req.user.id;
+
+  const [mySupervisorRes, incomingRes, superviseesRes, outgoingRes] = await Promise.all([
+    pool.query(
+      `SELECT s.id, s.status, s.created_at, s.updated_at, s.supervisor_id, u.email AS supervisor_email
+       FROM supervision s
+       JOIN users u ON u.id = s.supervisor_id
+       WHERE s.user_id=$1 AND s.status='approved'
+       ORDER BY s.updated_at DESC
+       LIMIT 1`,
+      [userId]
+    ),
+    pool.query(
+      `SELECT s.id, s.status, s.created_at, s.updated_at, s.supervisor_id, u.email AS supervisor_email
+       FROM supervision s
+       JOIN users u ON u.id = s.supervisor_id
+       WHERE s.user_id=$1 AND s.status='pending'
+       ORDER BY s.created_at DESC`,
+      [userId]
+    ),
+    pool.query(
+      `SELECT s.id, s.status, s.created_at, s.updated_at, s.user_id AS supervisee_id, u.email AS supervisee_email
+       FROM supervision s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.supervisor_id=$1 AND s.status='approved'
+       ORDER BY s.updated_at DESC`,
+      [userId]
+    ),
+    pool.query(
+      `SELECT s.id, s.status, s.created_at, s.updated_at, s.user_id AS target_user_id, u.email AS target_user_email
+       FROM supervision s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.supervisor_id=$1 AND s.status='pending'
+       ORDER BY s.created_at DESC`,
+      [userId]
+    )
+  ]);
+
+  res.json({
+    my_supervisor: mySupervisorRes.rows[0] || null,
+    incoming_requests: incomingRes.rows || [],
+    supervisees: superviseesRes.rows || [],
+    outgoing_requests: outgoingRes.rows || []
+  });
+});
+
+app.get('/api/supervision/supervisees', requireAuth, async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT s.user_id AS supervisee_id, u.email AS supervisee_email
+     FROM supervision s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.supervisor_id=$1 AND s.status='approved'
+     ORDER BY u.email ASC`,
+    [req.user.id]
+  );
+  res.json({ supervisees: rows });
+});
+
+app.post('/api/supervision/request', requireAuth, async (req, res) => {
+  const targetEmail = normalizeEmail(req.body?.user_email);
+  if (!targetEmail || !targetEmail.includes('@')) return res.status(400).json({ error: 'invalid_email' });
+
+  const targetRes = await pool.query(`SELECT id, email FROM users WHERE email=$1`, [targetEmail]);
+  if (!targetRes.rows.length) return res.status(404).json({ error: 'user_not_found' });
+  const target = targetRes.rows[0];
+
+  if (target.id === req.user.id) return res.status(400).json({ error: 'cannot_supervise_self' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const activeRes = await client.query(
+      `SELECT id, status, supervisor_id
+       FROM supervision
+       WHERE user_id=$1 AND status IN ('pending','approved')
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [target.id]
+    );
+    if (activeRes.rows.length) {
+      const s = activeRes.rows[0];
+      await client.query('ROLLBACK');
+      if (s.status === 'approved') return res.status(409).json({ error: 'user_already_has_supervisor' });
+      return res.status(409).json({ error: 'request_already_pending' });
+    }
+
+    const ins = await client.query(
+      `INSERT INTO supervision (user_id, supervisor_id, status, requested_by, created_at, updated_at)
+       VALUES ($1,$2,'pending',$2, now(), now())
+       RETURNING id, user_id, supervisor_id, status, created_at, updated_at`,
+      [target.id, req.user.id]
+    );
+    const row = ins.rows[0];
+
+    // audit: supervisor
+    await writeAudit(client, {
+      userId: req.user.id,
+      entityType: 'supervision',
+      entityId: row.id,
+      action: 'request_supervision',
+      prev: null,
+      next: { user_id: row.user_id, supervisor_id: row.supervisor_id, status: row.status },
+      meta: { target_email: target.email, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    // audit: target user
+    await writeAudit(client, {
+      userId: target.id,
+      entityType: 'supervision',
+      entityId: row.id,
+      action: 'supervision_request_received',
+      prev: null,
+      next: { user_id: row.user_id, supervisor_id: row.supervisor_id, status: row.status },
+      meta: { supervisor_email: req.user.email, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    await client.query('COMMIT');
+    res.json({ request: row });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    if (String(e?.message || '').includes('uniq_supervision_active_per_user')) {
+      return res.status(409).json({ error: 'user_already_has_supervisor' });
+    }
+    console.error(e);
+    res.status(500).json({ error: 'server_error' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/supervision/approve', requireAuth, async (req, res) => {
+  const requestId = String(req.body?.request_id || '').trim();
+  if (!requestId) return res.status(400).json({ error: 'missing_request_id' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const reqRes = await client.query(
+      `SELECT id, user_id, supervisor_id, status
+       FROM supervision
+       WHERE id=$1 AND user_id=$2 AND status='pending'
+       FOR UPDATE`,
+      [requestId, req.user.id]
+    );
+    if (!reqRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const prev = reqRes.rows[0];
+
+    const upd = await client.query(
+      `UPDATE supervision
+       SET status='approved', updated_at=now()
+       WHERE id=$1
+       RETURNING id, user_id, supervisor_id, status, created_at, updated_at`,
+      [requestId]
+    );
+    const next = upd.rows[0];
+
+    const supervisorUser = await client.query(`SELECT id, email FROM users WHERE id=$1`, [next.supervisor_id]);
+    const supervisorEmail = supervisorUser.rows[0]?.email || '';
+
+    // audit: primary
+    await writeAudit(client, {
+      userId: req.user.id,
+      entityType: 'supervision',
+      entityId: requestId,
+      action: 'approve_supervisor',
+      prev,
+      next,
+      meta: { supervisor_email: supervisorEmail, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    // audit: supervisor
+    await writeAudit(client, {
+      userId: next.supervisor_id,
+      entityType: 'supervision',
+      entityId: requestId,
+      action: 'supervision_approved',
+      prev,
+      next,
+      meta: { user_email: req.user.email, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    await client.query('COMMIT');
+    res.json({ supervision: next });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    console.error(e);
+    res.status(500).json({ error: 'server_error' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/supervision/deny', requireAuth, async (req, res) => {
+  const requestId = String(req.body?.request_id || '').trim();
+  if (!requestId) return res.status(400).json({ error: 'missing_request_id' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const reqRes = await client.query(
+      `SELECT id, user_id, supervisor_id, status
+       FROM supervision
+       WHERE id=$1 AND user_id=$2 AND status='pending'
+       FOR UPDATE`,
+      [requestId, req.user.id]
+    );
+    if (!reqRes.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const prev = reqRes.rows[0];
+
+    const upd = await client.query(
+      `UPDATE supervision
+       SET status='denied', updated_at=now()
+       WHERE id=$1
+       RETURNING id, user_id, supervisor_id, status, created_at, updated_at`,
+      [requestId]
+    );
+    const next = upd.rows[0];
+
+    await writeAudit(client, {
+      userId: req.user.id,
+      entityType: 'supervision',
+      entityId: requestId,
+      action: 'deny_supervisor',
+      prev,
+      next,
+      meta: { ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+    await writeAudit(client, {
+      userId: next.supervisor_id,
+      entityType: 'supervision',
+      entityId: requestId,
+      action: 'supervision_denied',
+      prev,
+      next,
+      meta: { user_email: req.user.email, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    await client.query('COMMIT');
+    res.json({ supervision: next });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    console.error(e);
+    res.status(500).json({ error: 'server_error' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/supervision/revoke', requireAuth, async (req, res) => {
+  const id = String(req.body?.id || '').trim();
+  const supervisorId = String(req.body?.supervisor_id || '').trim();
+  if (!id && !supervisorId) return res.status(400).json({ error: 'missing_id' });
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const sel = await client.query(
+      id
+        ? `SELECT id, user_id, supervisor_id, status FROM supervision WHERE id=$1 AND user_id=$2 AND status IN ('pending','approved') FOR UPDATE`
+        : `SELECT id, user_id, supervisor_id, status FROM supervision WHERE user_id=$1 AND supervisor_id=$2 AND status IN ('pending','approved') FOR UPDATE`,
+      id ? [id, req.user.id] : [req.user.id, supervisorId]
+    );
+    if (!sel.rows.length) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const prev = sel.rows[0];
+
+    const upd = await client.query(
+      `UPDATE supervision
+       SET status='revoked', updated_at=now()
+       WHERE id=$1
+       RETURNING id, user_id, supervisor_id, status, created_at, updated_at`,
+      [prev.id]
+    );
+    const next = upd.rows[0];
+
+    await writeAudit(client, {
+      userId: req.user.id,
+      entityType: 'supervision',
+      entityId: prev.id,
+      action: 'revoke_supervisor',
+      prev,
+      next,
+      meta: { ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+    await writeAudit(client, {
+      userId: next.supervisor_id,
+      entityType: 'supervision',
+      entityId: prev.id,
+      action: 'supervision_revoked',
+      prev,
+      next,
+      meta: { user_email: req.user.email, ip: req.ip, ua: req.get('user-agent') || '' }
+    });
+
+    await client.query('COMMIT');
+    res.json({ supervision: next });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    console.error(e);
+    res.status(500).json({ error: 'server_error' });
+  } finally {
+    client.release();
+  }
+});
+
 // --- audit
 app.get('/api/audit', requireAuth, async (req, res) => {
+  const ctx = await getViewContext(req);
+  if (!ctx) return res.status(403).json({ error: 'forbidden' });
+
   const limit = Math.min(1000, Math.max(1, Number(req.query.limit || 12)));
   const offset = Math.max(0, Number(req.query.offset || 0));
   const { rows } = await pool.query(
@@ -573,9 +918,9 @@ app.get('/api/audit', requireAuth, async (req, res) => {
      WHERE user_id=$1
      ORDER BY created_at DESC
      LIMIT $2 OFFSET $3`,
-    [req.user.id, limit, offset]
+    [ctx.targetUserId, limit, offset]
   );
-  res.json({ audit: rows });
+  res.json({ audit: rows, view: ctx });
 });
 
 // Serve static UI

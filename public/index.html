@@ -42,8 +42,14 @@
         <div class="small">Хранилище: NeonDB (PostgreSQL) через backend на Render</div>
       </div>
 
-      <div class="flex items-center gap-2">
-        <div class="small" id="auth-status">Не авторизован</div>
+      <div class="flex items-center gap-3">
+        <div class="text-right">
+          <div class="small" id="auth-status">Не авторизован</div>
+          <div class="small hidden" id="view-as-wrap">
+            Просмотр: <select id="view-as" class="border p-1 rounded text-sm"></select>
+            <span id="view-as-badge" class="ml-1 text-xs text-gray-500"></span>
+          </div>
+        </div>
         <button id="open-login" class="btn bg-gray-100 text-sm">Войти</button>
         <button id="logout" class="btn bg-red-100 text-sm hidden">Выйти</button>
       </div>
@@ -163,6 +169,30 @@
         <section class="card">
           <div class="font-semibold small mb-2">Audit log</div>
           <div id="audit-list" class="scrollbox small"></div>
+        </section>
+
+        <section class="card small">
+          <div class="font-semibold mb-2">Supervisor</div>
+
+          <div class="mb-3">
+            <div class="small text-gray-500">Запросить доступ к аккаунту (как supervisor)</div>
+            <div class="flex gap-2 mt-1">
+              <input id="supervision-request-email" type="email" placeholder="email пользователя" class="w-full border p-1 rounded text-sm" />
+              <button id="supervision-request-btn" type="button" class="btn bg-gray-100 text-sm">Запрос</button>
+            </div>
+            <div id="supervision-request-error" class="text-red-600 text-sm mt-1"></div>
+          </div>
+
+          <div class="mb-3">
+            <div class="small text-gray-500">Мой supervisor</div>
+            <div id="my-supervisor" class="mt-1">—</div>
+            <button id="revoke-supervisor" type="button" class="btn bg-red-100 text-sm mt-2 hidden">Отозвать доступ</button>
+          </div>
+
+          <div>
+            <div class="small text-gray-500">Запросы на доступ ко мне</div>
+            <div id="incoming-requests" class="mt-2 space-y-2"></div>
+          </div>
         </section>
 
         <section class="card small">

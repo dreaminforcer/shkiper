@@ -45,8 +45,20 @@
       user: null,
       entries: [],
       tasks: [],
-      audit: []
+      audit: [],
+      supervision: null,
+      viewAs: null
     };
+
+    function withAs(url){
+      if(!state.user) return url;
+      const as = state.viewAs && state.viewAs !== state.user.id ? String(state.viewAs) : '';
+      if(!as) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'as=' + encodeURIComponent(as);
+    }
+    function isReadOnlyView(){
+      return !!(state.user && state.viewAs && state.viewAs !== state.user.id);
+    }
 
     // Auth UI
     const authStatus = document.getElementById('auth-status');
@@ -59,6 +71,19 @@
     const authLoginBtn = document.getElementById('auth-login');
     const authRegisterBtn = document.getElementById('auth-register');
     const authError = document.getElementById('auth-error');
+
+    // View-as (supervisor read-only mode)
+    const viewAsWrap = document.getElementById('view-as-wrap');
+    const viewAsSelect = document.getElementById('view-as');
+    const viewAsBadge = document.getElementById('view-as-badge');
+
+    // Supervisor UI
+    const supervisionRequestEmail = document.getElementById('supervision-request-email');
+    const supervisionRequestBtn = document.getElementById('supervision-request-btn');
+    const supervisionRequestError = document.getElementById('supervision-request-error');
+    const mySupervisorEl = document.getElementById('my-supervisor');
+    const revokeSupervisorBtn = document.getElementById('revoke-supervisor');
+    const incomingRequestsEl = document.getElementById('incoming-requests');
 
     function showAuthModal(){
       authError.textContent = '';
@@ -79,6 +104,141 @@
         logoutBtn.classList.add('hidden');
       }
     }
+
+    function ensureViewAsValid(){
+      if(!state.user){ state.viewAs = null; return; }
+      const allowed = new Map();
+      allowed.set(state.user.id, state.user.email);
+      (state.supervision?.supervisees || []).forEach(s => {
+        if(s && s.supervisee_id) allowed.set(s.supervisee_id, s.supervisee_email || s.supervisee_id);
+      });
+      if(!state.viewAs || !allowed.has(state.viewAs)) {
+        state.viewAs = state.user.id;
+      }
+      try{ localStorage.setItem('skiper_view_as', state.viewAs); } catch(e) {}
+    }
+
+    function renderViewAs(){
+      if(!state.user){
+        viewAsWrap.classList.add('hidden');
+        viewAsSelect.innerHTML = '';
+        viewAsBadge.textContent = '';
+        return;
+      }
+
+      const options = [{ id: state.user.id, label: state.user.email + ' (я)' }];
+      (state.supervision?.supervisees || []).forEach(s => {
+        options.push({ id: s.supervisee_id, label: (s.supervisee_email || s.supervisee_id) + ' (supervisee)' });
+      });
+
+      ensureViewAsValid();
+
+      viewAsSelect.innerHTML = '';
+      options.forEach(o => {
+        const opt = document.createElement('option');
+        opt.value = o.id;
+        opt.textContent = o.label;
+        viewAsSelect.appendChild(opt);
+      });
+      viewAsSelect.value = state.viewAs;
+      viewAsWrap.classList.toggle('hidden', options.length <= 1);
+      viewAsBadge.textContent = isReadOnlyView() ? 'read-only' : '';
+    }
+
+    viewAsSelect.addEventListener('change', async () => {
+      if(!state.user) return;
+      state.viewAs = viewAsSelect.value;
+      try{ localStorage.setItem('skiper_view_as', state.viewAs); } catch(e) {}
+      editingEntryId = null;
+      saveEntryBtn.textContent = 'Добавить';
+      await Promise.all([loadEntries(), loadTasks(), loadAudit(12)]);
+      refreshAll();
+    });
+
+    function renderSupervisionCard(){
+      // My supervisor
+      const s = state.supervision?.my_supervisor;
+      if(s && s.supervisor_email){
+        mySupervisorEl.textContent = s.supervisor_email;
+        revokeSupervisorBtn.classList.remove('hidden');
+      } else {
+        mySupervisorEl.textContent = '—';
+        revokeSupervisorBtn.classList.add('hidden');
+      }
+
+      // Incoming requests
+      const incoming = state.supervision?.incoming_requests || [];
+      incomingRequestsEl.innerHTML = '';
+      if(!incoming.length){
+        incomingRequestsEl.innerHTML = '<div class="text-gray-500">—</div>';
+      } else {
+        incoming.forEach(r => {
+          const row = document.createElement('div');
+          row.className = 'p-2 border rounded';
+          row.innerHTML = `
+            <div class="font-medium">${escapeHtml(r.supervisor_email || 'unknown')}</div>
+            <div class="small text-gray-500">status: ${escapeHtml(r.status)} • ${new Date(r.created_at).toLocaleString()}</div>
+            <div class="flex gap-2 mt-2">
+              <button class="btn bg-green-600 text-white text-sm" data-action="approve" data-id="${r.id}">Разрешить</button>
+              <button class="btn bg-gray-100 text-sm" data-action="deny" data-id="${r.id}">Отклонить</button>
+            </div>
+          `;
+          incomingRequestsEl.appendChild(row);
+        });
+
+        incomingRequestsEl.querySelectorAll('[data-action="approve"]').forEach(btn => btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-id');
+          try{
+            await api('/api/supervision/approve', { method:'POST', body: JSON.stringify({ request_id: id }) });
+            await loadSupervision();
+            renderViewAs();
+            renderSupervisionCard();
+          } catch(e){
+            alert('Ошибка: ' + e.message);
+          }
+        }));
+
+        incomingRequestsEl.querySelectorAll('[data-action="deny"]').forEach(btn => btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-id');
+          try{
+            await api('/api/supervision/deny', { method:'POST', body: JSON.stringify({ request_id: id }) });
+            await loadSupervision();
+            renderSupervisionCard();
+          } catch(e){
+            alert('Ошибка: ' + e.message);
+          }
+        }));
+      }
+    }
+
+    supervisionRequestBtn.addEventListener('click', async () => {
+      try{
+        supervisionRequestError.textContent = '';
+        const email = String(supervisionRequestEmail.value || '').trim();
+        if(!email || !email.includes('@')){ supervisionRequestError.textContent = 'Нужен корректный email'; return; }
+        await api('/api/supervision/request', { method:'POST', body: JSON.stringify({ user_email: email }) });
+        supervisionRequestEmail.value = '';
+        await loadSupervision();
+        renderViewAs();
+        renderSupervisionCard();
+        alert('Запрос отправлен. Владелец аккаунта должен разрешить доступ.');
+      } catch(e){
+        supervisionRequestError.textContent = 'Ошибка: ' + e.message;
+      }
+    });
+
+    revokeSupervisorBtn.addEventListener('click', async () => {
+      const s = state.supervision?.my_supervisor;
+      if(!s || !s.id) return;
+      if(!confirm('Отозвать доступ у supervisor?')) return;
+      try{
+        await api('/api/supervision/revoke', { method:'POST', body: JSON.stringify({ id: s.id }) });
+        await loadSupervision();
+        renderSupervisionCard();
+      } catch(e){
+        alert('Ошибка: ' + e.message);
+      }
+    });
 
     openLoginBtn.addEventListener('click', showAuthModal);
     authCloseBtn.addEventListener('click', hideAuthModal);
@@ -126,6 +286,9 @@
       state.entries = [];
       state.tasks = [];
       state.audit = [];
+      state.supervision = null;
+      state.viewAs = null;
+      try{ localStorage.removeItem('skiper_view_as'); } catch(e) {}
       renderAuthHeader();
       clearUI();
       showAuthModal();
@@ -144,12 +307,63 @@
       }
     }
 
-    async function loadEntries(){ const r = await api('/api/entries'); state.entries = r.entries || []; }
-    async function loadTasks(){ const r = await api('/api/tasks'); state.tasks = r.tasks || []; }
-    async function loadAudit(limit){ const r = await api('/api/audit?limit=' + (limit || 12)); state.audit = r.audit || []; }
+    async function loadEntries(){
+      try{
+        const r = await api(withAs('/api/entries'));
+        state.entries = r.entries || [];
+      } catch(e){
+        if(e && e.status === 403 && state.user){
+          state.viewAs = state.user.id;
+          try{ localStorage.setItem('skiper_view_as', state.viewAs); } catch(err) {}
+          const r = await api('/api/entries');
+          state.entries = r.entries || [];
+          return;
+        }
+        throw e;
+      }
+    }
+    async function loadTasks(){
+      try{
+        const r = await api(withAs('/api/tasks'));
+        state.tasks = r.tasks || [];
+      } catch(e){
+        if(e && e.status === 403 && state.user){
+          state.viewAs = state.user.id;
+          try{ localStorage.setItem('skiper_view_as', state.viewAs); } catch(err) {}
+          const r = await api('/api/tasks');
+          state.tasks = r.tasks || [];
+          return;
+        }
+        throw e;
+      }
+    }
+    async function loadAudit(limit){
+      const url = '/api/audit?limit=' + (limit || 12);
+      try{
+        const r = await api(withAs(url));
+        state.audit = r.audit || [];
+      } catch(e){
+        if(e && e.status === 403 && state.user){
+          state.viewAs = state.user.id;
+          try{ localStorage.setItem('skiper_view_as', state.viewAs); } catch(err) {}
+          const r = await api(url);
+          state.audit = r.audit || [];
+          return;
+        }
+        throw e;
+      }
+    }
+    async function loadSupervision(){
+      try{
+        const r = await api('/api/supervision/overview');
+        state.supervision = r;
+      } catch(e){
+        state.supervision = null;
+      }
+    }
 
     async function loadAll(){
-      await Promise.all([loadEntries(), loadTasks(), loadAudit(12)]);
+      await Promise.all([loadSupervision(), loadEntries(), loadTasks(), loadAudit(12)]);
     }
 
     // Chart
@@ -267,12 +481,52 @@
       countActionsEl.textContent = '0';
       renderScale(0);
       if(progressChart) progressChart.destroy();
+
+      // supervisor UI
+      viewAsWrap.classList.add('hidden');
+      viewAsSelect.innerHTML = '';
+      viewAsBadge.textContent = '';
+      mySupervisorEl.textContent = '—';
+      revokeSupervisorBtn.classList.add('hidden');
+      incomingRequestsEl.innerHTML = '';
+    }
+
+    function setDisabled(el, disabled){
+      if(!el) return;
+      el.disabled = !!disabled;
+      el.classList.toggle('opacity-60', !!disabled);
+      el.classList.toggle('cursor-not-allowed', !!disabled);
+    }
+
+    function applyReadOnlyUI(){
+      const ro = isReadOnlyView();
+      viewAsBadge.textContent = ro ? 'read-only' : '';
+
+      // entries
+      setDisabled(entryDate, ro);
+      setDisabled(entryDesc, ro);
+      setDisabled(entryValue, ro);
+      setDisabled(saveEntryBtn, ro);
+      setDisabled(clearEntriesBtn, ro);
+
+      // tasks
+      setDisabled(taskTitle, ro);
+      setDisabled(taskValue, ro);
+      setDisabled(taskDue, ro);
+      setDisabled(addTaskBtn, ro);
+      setDisabled(clearTasksBtn, ro);
+
+      // import is a write operation
+      setDisabled(importCsvBtn, ro);
+      setDisabled(csvFileInput, ro);
     }
 
     function renderEntriesUI(){
       const entries = state.entries.slice().sort((a,b)=> new Date(b.date) - new Date(a.date));
       positiveList.innerHTML = '';
       negativeList.innerHTML = '';
+
+      const ro = isReadOnlyView();
 
       entries.forEach(e=>{
         const el = document.createElement('div');
@@ -288,39 +542,41 @@
         const actions = document.createElement('div');
         actions.className = 'entry-actions';
 
-        const editBtn = document.createElement('button');
-        editBtn.textContent = 'Edit';
-        editBtn.className = 'btn bg-yellow-100 text-sm';
-        editBtn.addEventListener('click', (ev)=>{
-          ev.stopPropagation();
-          editingEntryId = e.id;
-          entryDate.value = new Date(e.date).toISOString().slice(0,16);
-          entryDesc.value = e.description;
-          entryValue.value = e.value;
-          saveEntryBtn.textContent = 'Сохранить изменения';
-        });
+        if(!ro){
+          const editBtn = document.createElement('button');
+          editBtn.textContent = 'Edit';
+          editBtn.className = 'btn bg-yellow-100 text-sm';
+          editBtn.addEventListener('click', (ev)=>{
+            ev.stopPropagation();
+            editingEntryId = e.id;
+            entryDate.value = new Date(e.date).toISOString().slice(0,16);
+            entryDesc.value = e.description;
+            entryValue.value = e.value;
+            saveEntryBtn.textContent = 'Сохранить изменения';
+          });
 
-        const delBtn = document.createElement('button');
-        delBtn.textContent = 'Del';
-        delBtn.className = 'btn bg-red-100 text-sm';
-        delBtn.addEventListener('click', async (ev)=>{
-          ev.stopPropagation();
-          if(!confirm('Удалить запись?')) return;
-          try{
-            await api('/api/entries/' + e.id, { method:'DELETE' });
-            await afterWrite();
-          } catch(err){
-            logErr(err.message);
-            alert('Ошибка: ' + err.message);
-          }
-        });
+          const delBtn = document.createElement('button');
+          delBtn.textContent = 'Del';
+          delBtn.className = 'btn bg-red-100 text-sm';
+          delBtn.addEventListener('click', async (ev)=>{
+            ev.stopPropagation();
+            if(!confirm('Удалить запись?')) return;
+            try{
+              await api('/api/entries/' + e.id, { method:'DELETE' });
+              await afterWrite();
+            } catch(err){
+              logErr(err.message);
+              alert('Ошибка: ' + err.message);
+            }
+          });
 
-        actions.appendChild(editBtn);
-        actions.appendChild(delBtn);
+          actions.appendChild(editBtn);
+          actions.appendChild(delBtn);
+        }
 
         el.appendChild(left);
         el.appendChild(right);
-        el.appendChild(actions);
+        if(!ro) el.appendChild(actions);
 
         if(Number(e.value) >= 0) positiveList.appendChild(el);
         else negativeList.appendChild(el);
@@ -330,6 +586,7 @@
     function renderTasksUI(){
       const tasks = state.tasks.slice().sort((a,b)=> new Date(b.created_at) - new Date(a.created_at));
       tasksList.innerHTML = '';
+      const ro = isReadOnlyView();
       if(tasks.length === 0){
         tasksList.innerHTML = '<div class="small text-gray-500">Задач нет</div>';
         return;
@@ -347,10 +604,12 @@
             <div class="font-medium">${escapeHtml(t.title)} ${doneTag}</div>
             <div class="small text-gray-500">${due} • planned: ${Number(t.planned_value || 0)}</div>
           </div>
-          <div class="flex gap-2 items-center">
-            ${t.status !== 'done' ? `<button class="px-2 py-1 bg-green-500 text-white rounded text-sm" data-task-id="${t.id}" data-action="mark">Mark done</button>` : ''}
-            <button class="px-2 py-1 bg-gray-100 rounded text-sm" data-task-id="${t.id}" data-action="del">Delete</button>
-          </div>
+          ${ro ? '' : `
+            <div class="flex gap-2 items-center">
+              ${t.status !== 'done' ? `<button class="px-2 py-1 bg-green-500 text-white rounded text-sm" data-task-id="${t.id}" data-action="mark">Mark done</button>` : ''}
+              <button class="px-2 py-1 bg-gray-100 rounded text-sm" data-task-id="${t.id}" data-action="del">Delete</button>
+            </div>
+          `}
         `;
         tasksList.appendChild(el);
       });
@@ -469,6 +728,11 @@
       renderEntriesUI();
       renderTasksUI();
       renderAuditUI();
+
+      // header + supervisor
+      renderViewAs();
+      renderSupervisionCard();
+      applyReadOnlyUI();
     }
 
     async function afterWrite(){
@@ -479,6 +743,10 @@
     // Bind actions
     saveEntryBtn.addEventListener('click', async () => {
       try{
+        if(isReadOnlyView()){
+          alert('Режим read-only (supervisor). Изменения запрещены.');
+          return;
+        }
         entryError.textContent = '';
         const date = entryDate.value;
         const desc = entryDesc.value.trim();
@@ -507,6 +775,10 @@
     });
 
     clearEntriesBtn.addEventListener('click', async ()=> {
+      if(isReadOnlyView()){
+        alert('Режим read-only (supervisor). Изменения запрещены.');
+        return;
+      }
       if(!confirm('Очистить все записи?')) return;
       try{
         await api('/api/entries', { method:'DELETE' });
@@ -519,6 +791,10 @@
 
     addTaskBtn.addEventListener('click', async ()=> {
       try{
+        if(isReadOnlyView()){
+          alert('Режим read-only (supervisor). Изменения запрещены.');
+          return;
+        }
         taskError.textContent = '';
         const title = taskTitle.value.trim();
         const val = parseFloat(taskValue.value || 0);
@@ -539,6 +815,10 @@
     });
 
     clearTasksBtn.addEventListener('click', async ()=> {
+      if(isReadOnlyView()){
+        alert('Режим read-only (supervisor). Изменения запрещены.');
+        return;
+      }
       if(!confirm('Очистить все задачи?')) return;
       try{
         await api('/api/tasks', { method:'DELETE' });
@@ -575,7 +855,13 @@
       }
     });
 
-    importCsvBtn.addEventListener('click', ()=> csvFileInput.click());
+    importCsvBtn.addEventListener('click', ()=> {
+      if(isReadOnlyView()){
+        alert('Режим read-only (supervisor). Импорт запрещён.');
+        return;
+      }
+      csvFileInput.click();
+    });
 
     csvFileInput.addEventListener('change', (ev) => {
       const f = ev.target.files[0];
@@ -583,6 +869,10 @@
       const reader = new FileReader();
       reader.onload = async (e) => {
         try{
+          if(isReadOnlyView()){
+            alert('Режим read-only (supervisor). Импорт запрещён.');
+            return;
+          }
           const text = e.target.result;
           const lines = String(text || '').split(/\r?\n/).filter(Boolean);
           if(!lines.length) return;
@@ -628,6 +918,11 @@
     // Init
     (async function init(){
       entryDate.value = new Date().toISOString().slice(0,16);
+
+      try{
+        const stored = localStorage.getItem('skiper_view_as');
+        if(stored) state.viewAs = stored;
+      } catch(e) {}
 
       renderAuthHeader();
       const ok = await loadMe();

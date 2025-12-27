@@ -47,3 +47,23 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_user_created ON audit_log(user_id, created_at DESC);
+
+-- Supervisor access (one supervisor per user; supervisor is read-only)
+CREATE TABLE IF NOT EXISTS supervision (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  supervisor_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  status text NOT NULL CHECK (status IN ('pending','approved','denied','revoked')),
+  requested_by uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT supervision_no_self CHECK (user_id <> supervisor_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_supervision_user_status ON supervision(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_supervision_supervisor_status ON supervision(supervisor_id, status);
+
+-- Ensure a user can have only one active (pending/approved) supervisor relationship at a time.
+CREATE UNIQUE INDEX IF NOT EXISTS uniq_supervision_active_per_user
+  ON supervision(user_id)
+  WHERE status IN ('pending','approved');
